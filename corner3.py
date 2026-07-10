@@ -231,7 +231,7 @@ def detect_board_edges(frame, debug=False, tag="frame"):
     return {'group_a': edges_a, 'group_b': edges_b}
 
 
-frame = cv2.imread("image copy 3.png")
+frame = cv2.imread("image.png")
 edges = detect_board_edges(frame, debug=True, tag="chess")
 print(f"Direction A: {len(edges['group_a'])} edge(s)")
 print(f"Direction B: {len(edges['group_b'])} edge(s)")

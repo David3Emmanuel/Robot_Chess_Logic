@@ -28,8 +28,10 @@ def find_chessboard_corners(frame, pattern_size=(7, 7), debug=False, tag="frame"
 
     found, corners = cv2.findChessboardCorners(
         gray, pattern_size,
-        flags=cv2.CALIB_CB_ADAPTIVE_THRESH + cv2.CALIB_CB_NORMALIZE_IMAGE
+        flags=cv2.CALIB_CB_ADAPTIVE_THRESH + cv2.CALIB_CB_NORMALIZE_IMAGE #+ cv2.CALIB_CB_FAST_CHECK
     )
+    
+    # found, corners = cv2.findChessboardCornersSB(gray, pattern_size, flags=cv2.CALIB_CB_EXHAUSTIVE)
 
     if debug:
         _ensure_debug_dir()
@@ -112,7 +114,7 @@ def draw_corner_overlay(frame, corners, labels=None, color=(0, 255, 0), point_co
 
 
 if __name__ == "__main__":
-    IMAGE_PATH = "image.png"  # update to your empty-board test photo
+    IMAGE_PATH = "image copy.png"  # update to your empty-board test photo
     PATTERN_SIZE = (7, 7)      # internal corners for a standard 8x8 board
 
     frame = cv2.imread(IMAGE_PATH)
