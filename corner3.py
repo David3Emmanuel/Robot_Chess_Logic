@@ -215,9 +215,12 @@ def detect_board_edges(frame, debug=False, tag="frame"):
     """
     raw_lines = detect_raw_lines(frame, debug=debug, tag=tag)
     group_a_segs, group_b_segs = classify_lines_by_angle(raw_lines, frame=frame, debug=debug, tag=tag)
+    
+    group_a_segs = _filter_image_border_artifacts(group_a_segs, frame.shape)
+    group_b_segs = _filter_image_border_artifacts(group_b_segs, frame.shape)
 
-    edges_a = fit_one_or_two_lines(group_a_segs)
-    edges_b = fit_one_or_two_lines(group_b_segs)
+    edges_a = find_outer_lines(group_a_segs)
+    edges_b = find_outer_lines(group_b_segs)
 
     if debug:
         _ensure_debug_dir()
@@ -230,6 +233,66 @@ def detect_board_edges(frame, debug=False, tag="frame"):
 
     return {'group_a': edges_a, 'group_b': edges_b}
 
+
+def _filter_image_border_artifacts(segments, frame_shape, border_margin=5):
+    """
+    Drop segments that lie essentially ON the image boundary (letterboxing,
+    black bars, sensor edge artifacts) — these aren't real object edges and
+    would otherwise dominate 'outermost line' selection.
+    """
+    h, w = frame_shape[:2]
+    filtered = []
+    for x1, y1, x2, y2 in segments:
+        on_border = (
+            (min(y1, y2) <= border_margin and max(y1, y2) <= border_margin) or
+            (min(y1, y2) >= h - border_margin and max(y1, y2) >= h - border_margin) or
+            (min(x1, x2) <= border_margin and max(x1, x2) <= border_margin) or
+            (min(x1, x2) >= w - border_margin and max(x1, x2) >= w - border_margin)
+        )
+        if not on_border:
+            filtered.append((x1, y1, x2, y2))
+    return filtered
+
+
+def find_outer_lines(segments, n_clusters=None):
+    """
+    Given segments all roughly in one direction (e.g. all near-vertical
+    board+grid lines), find the two OUTERMOST lines — i.e. the board's
+    actual left/right (or top/bottom) boundary — rather than whichever
+    line has the most Hough support (which favors internal grid lines
+    on a chessboard, since there are many more of them).
+    """
+    points = []
+    for x1, y1, x2, y2 in segments:
+        points.append((x1, y1))
+        points.append((x2, y2))
+    points = np.array(points, dtype=np.float64)
+
+    if len(points) < 2:
+        return []
+
+    # Rough overall direction via total least squares on ALL points
+    vx, vy, x0, y0 = cv2.fitLine(points, cv2.DIST_L2, 0, 0.01, 0.01).flatten()
+    normal = np.array([-vy, vx])
+    offsets = (points - np.array([x0, y0])) @ normal
+
+    # The board boundary sits at the min and max end of the offset range,
+    # NOT at the densest cluster
+    min_idx = np.argmin(offsets)
+    max_idx = np.argmax(offsets)
+
+    # Take a thin band of points near each extreme to fit a clean line,
+    # rather than trusting a single extreme point
+    span = offsets.max() - offsets.min()
+    band = max(span * 0.05, 5.0)  # 5% of total span, minimum 5px
+
+    near_min = points[offsets <= offsets.min() + band]
+    near_max = points[offsets >= offsets.max() - band]
+
+    line_min = _line_from_points(near_min, min_inlier_ratio=0.3) if len(near_min) >= 2 else None
+    line_max = _line_from_points(near_max, min_inlier_ratio=0.3) if len(near_max) >= 2 else None
+
+    return [l for l in (line_min, line_max) if l is not None]
 
 frame = cv2.imread("image.png")
 edges = detect_board_edges(frame, debug=True, tag="chess")
