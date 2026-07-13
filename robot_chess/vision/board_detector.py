@@ -114,7 +114,7 @@ def draw_corner_overlay(frame, corners, labels=None, color=(0, 255, 0), point_co
 
 
 if __name__ == "__main__":
-    IMAGE_PATH = "image copy.png"  # update to your empty-board test photo
+    IMAGE_PATH = "assets/image_copy.png"  # update to your empty-board test photo
     PATTERN_SIZE = (7, 7)      # internal corners for a standard 8x8 board
 
     frame = cv2.imread(IMAGE_PATH)

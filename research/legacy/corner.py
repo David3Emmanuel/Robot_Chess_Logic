@@ -89,7 +89,7 @@ def order_corners(pts):
     return rect
 
 
-IMAGE_PATH = "image copy.png"
+IMAGE_PATH = "assets/image_copy.png"
 base_filename, ext = IMAGE_PATH.rsplit('.', 1)
 
 frame = cv2.imread(IMAGE_PATH)

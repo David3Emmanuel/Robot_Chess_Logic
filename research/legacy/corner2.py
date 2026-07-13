@@ -57,7 +57,7 @@ def classify_lines_by_angle(lines):
 
     return group_a, group_b
 
-frame = cv2.imread("image copy.png")
+frame = cv2.imread("assets/image_copy.png")
 lines = detect_board_edges(frame, debug=True)
 group_a, group_b = classify_lines_by_angle(lines)
 

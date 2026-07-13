@@ -294,7 +294,7 @@ def find_outer_lines(segments, n_clusters=None):
 
     return [l for l in (line_min, line_max) if l is not None]
 
-frame = cv2.imread("image.png")
+frame = cv2.imread("assets/image.png")
 edges = detect_board_edges(frame, debug=True, tag="chess")
 print(f"Direction A: {len(edges['group_a'])} edge(s)")
 print(f"Direction B: {len(edges['group_b'])} edge(s)")

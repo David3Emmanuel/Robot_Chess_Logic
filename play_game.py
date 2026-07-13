@@ -1,6 +1,6 @@
 import sys
 import chess
-from chess_logic import ChessGame, board_to_presence_grid, parse_presence_grid
+from robot_chess.game import ChessGame, board_to_presence_grid, parse_presence_grid
 
 def print_presence_map_formatted(presence_map_or_str):
     """

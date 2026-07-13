@@ -1,0 +1,1 @@
+# Robot Chess Vision module

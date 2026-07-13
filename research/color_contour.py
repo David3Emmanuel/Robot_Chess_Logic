@@ -19,7 +19,7 @@ def find_board_by_frame_color(frame, debug=False):
     return approx
 
 
-frame = cv2.imread("image.png")
+frame = cv2.imread("assets/image.png")
 corners = find_board_by_frame_color(frame, debug=True)
 
 vis = frame.copy()

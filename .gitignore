@@ -8,3 +8,9 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Local debug directories and temporary visuals
+debug/
+*.jpg
+*.png
+!assets/*.png
