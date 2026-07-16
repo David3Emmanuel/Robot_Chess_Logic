@@ -1,28 +1,22 @@
 """
 board_detector.py -- Chessboard corner detection and homography for Robot Chess.
 
-Production path
----------------
-  find_chessboard_corners()         <- OpenCV checkerboard detector (existing)
-  estimate_board_outer_corners()    <- extrapolate the 4 outer board corners (existing)
-  detect_corners_and_homography()   <- **stub** -- replace this when your new board arrives
+Detection strategy
+------------------
+The board has a clear boundary visible even with pieces. Two detectors are
+tried in order:
 
-Stub contract
--------------
-  detect_corners_and_homography(frame) must return:
+  1. (Primary)  Hough-line outer-boundary: Canny + HoughLinesP, group lines
+                by angle, pick the two outermost per group, intersect for 4
+                corners. Works on any board with a clear rectangular outline.
 
-    corners : np.ndarray, shape (4, 2), dtype float32
-        Board outer corners in image space, ordered
-        [top-left, top-right, bottom-right, bottom-left].
+  2. (Fallback) Bright-surface contour: mask the light playing surface, run
+                morphological closing to bridge dark squares, fit a quad to
+                the largest contour.
 
-    H : np.ndarray, shape (3, 3), dtype float64
-        Homography matrix that maps image coords -> a square output view.
-        Computed with cv2.getPerspectiveTransform / cv2.findHomography.
-
-    None, None  -- if detection fails.
-
-Everything else in the pipeline (warping, square extraction, classification)
-calls detect_corners_and_homography() and never cares HOW corners were found.
+detect_corners_and_homography() is the single entry point called by the
+pipeline. When the new smaller board arrives, replace ONLY the body of that
+function. The signature and (corners, H) return contract must not change.
 """
 
 import os
@@ -40,98 +34,316 @@ def _ensure_debug_dir():
 
 
 # ---------------------------------------------------------------------------
-# Internal helpers (used by the current OpenCV-based path)
+# Corner ordering utility
 # ---------------------------------------------------------------------------
 
-def find_chessboard_corners(frame, pattern_size=(7, 7), debug=False, tag="frame"):
+def order_corners(pts: np.ndarray) -> np.ndarray:
     """
-    Detect the internal grid corners of a chessboard using OpenCV's
-    built-in checkerboard detector.
+    Re-order 4 points as [top-left, top-right, bottom-right, bottom-left].
 
-    pattern_size = (cols-1, rows-1) of INTERNAL corners. For a standard
-    8x8 board (8 squares per side), that's 7x7 internal intersections.
-
-    Best run on an empty board -- pieces occlude the pattern and will
-    likely break detection in the squares/rows they sit on.
-
-    Returns
-    -------
-    np.ndarray, shape (N, 2) of subpixel-refined (x, y) corner points,
-    ordered row-major from OpenCV's internal convention, or None if not found.
+    Works for any convex quadrilateral.
     """
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    pts  = pts.reshape(4, 2).astype(np.float32)
+    s    = pts.sum(axis=1)
+    diff = np.diff(pts, axis=1).ravel()
+    ordered = np.zeros((4, 2), dtype=np.float32)
+    ordered[0] = pts[np.argmin(s)]     # TL: smallest x+y
+    ordered[2] = pts[np.argmax(s)]     # BR: largest  x+y
+    ordered[1] = pts[np.argmin(diff)]  # TR: smallest y-x
+    ordered[3] = pts[np.argmax(diff)]  # BL: largest  y-x
+    return ordered
 
-    found, corners = cv2.findChessboardCorners(
-        gray, pattern_size,
-        flags=cv2.CALIB_CB_ADAPTIVE_THRESH + cv2.CALIB_CB_NORMALIZE_IMAGE
+
+# ---------------------------------------------------------------------------
+# Detector 1: Hough-line outer-boundary intersection
+# ---------------------------------------------------------------------------
+
+def _filter_border_segments(segments, frame_shape, margin=8):
+    """
+    Drop segments that sit on the image border (letterbox bars, sensor edge).
+
+    A segment is considered a border artifact if both endpoints are within
+    *margin* pixels of the same image edge.
+    """
+    h, w = frame_shape[:2]
+    kept = []
+    for x1, y1, x2, y2 in segments:
+        on_top    = max(y1, y2) <= margin
+        on_bottom = min(y1, y2) >= h - margin
+        on_left   = max(x1, x2) <= margin
+        on_right  = min(x1, x2) >= w - margin
+        if not (on_top or on_bottom or on_left or on_right):
+            kept.append((x1, y1, x2, y2))
+    return kept
+
+
+def _fit_line_abc(points: np.ndarray) -> tuple | None:
+    """Fit an (a, b, c) line (a*x + b*y = c) to a point cloud."""
+    points = np.array(points, dtype=np.float32)
+    if len(points) < 2:
+        return None
+    vx, vy, x0, y0 = cv2.fitLine(points, cv2.DIST_L2, 0, 0.01, 0.01).flatten()
+    a = -float(vy)
+    b =  float(vx)
+    c = a * float(x0) + b * float(y0)
+    return (a, b, c)
+
+
+def _line_intersection(l1: tuple, l2: tuple) -> np.ndarray | None:
+    """Return the (x, y) intersection of two (a, b, c) lines."""
+    a1, b1, c1 = l1
+    a2, b2, c2 = l2
+    det = a1 * b2 - a2 * b1
+    if abs(det) < 1e-6:
+        return None  # parallel
+    x = (c1 * b2 - c2 * b1) / det
+    y = (a1 * c2 - a2 * c1) / det
+    return np.array([x, y], dtype=np.float32)
+
+
+def _outer_two_lines(segments: list) -> list[tuple]:
+    """
+    Given a list of segments all roughly in one direction (e.g. all near-horizontal),
+    return the two outermost (a, b, c) boundary lines.
+
+    Strategy:
+    1. Compute the group's representative direction from the MEDIAN segment
+       angle -- more stable than fitLine on the full endpoint cloud, which
+       can be skewed by the spatial distribution of endpoints.
+    2. Project all endpoints onto the perpendicular of that direction.
+    3. Fit a line to the point band at each extreme (outermost 10%, min 15px).
+
+    This correctly handles near-vertical groups whose endpoint clouds are wide
+    (all endpoints span the board width) and would otherwise give a bad fitLine
+    direction if computed from the spatial cloud.
+    """
+    if len(segments) < 2:
+        return []
+
+    pts = np.array(
+        [(x, y) for x1, y1, x2, y2 in segments for x, y in [(x1, y1), (x2, y2)]],
+        dtype=np.float64,
     )
+
+    # Median segment angle -> representative direction unit vector
+    seg_angles_rad = np.array([
+        np.arctan2(y2 - y1, x2 - x1)
+        for x1, y1, x2, y2 in segments
+    ])
+    med_angle = float(np.median(seg_angles_rad))
+    direction = np.array([np.cos(med_angle), np.sin(med_angle)], dtype=np.float64)
+    normal    = np.array([-direction[1], direction[0]], dtype=np.float64)
+
+    # Project all endpoints onto the normal axis
+    centroid = pts.mean(axis=0)
+    offsets  = (pts - centroid) @ normal
+
+    span = offsets.max() - offsets.min()
+    if span < 20:
+        return []  # degenerate
+
+    band     = max(span * 0.10, 15.0)
+    near_min = pts[offsets <= offsets.min() + band]
+    near_max = pts[offsets >= offsets.max() - band]
+
+    l1 = _fit_line_abc(near_min)
+    l2 = _fit_line_abc(near_max)
+    return [l for l in (l1, l2) if l is not None]
+
+
+def _detect_via_hough_lines(
+    frame: np.ndarray,
+    canny_lo: int = 50,
+    canny_hi: int = 150,
+    hough_thresh: int = 80,
+    min_line_len: int = 60,
+    max_line_gap: int = 30,
+    debug: bool = False,
+    tag: str = "frame",
+) -> np.ndarray | None:
+    """
+    Detect board corners via Canny + HoughLinesP.
+
+    1. Detect line segments.
+    2. Filter image-border artifacts.
+    3. Split into two perpendicular angle groups.
+    4. Find the two outermost lines in each group.
+    5. Intersect the 4 pairs -> 4 corners.
+
+    Returns np.ndarray shape (4, 2) ordered [TL, TR, BR, BL], or None.
+    """
+    gray    = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    edges   = cv2.Canny(blurred, canny_lo, canny_hi)
+
+    raw = cv2.HoughLinesP(
+        edges, 1, np.pi / 180,
+        threshold=hough_thresh,
+        minLineLength=min_line_len,
+        maxLineGap=max_line_gap,
+    )
+    if raw is None:
+        return None
+
+    segments = _filter_border_segments(
+        [tuple(l.ravel()) for l in raw],
+        frame.shape,
+    )
+    if len(segments) < 4:
+        return None
+
+    # --- Angle classification ---
+    angles = np.array([
+        np.degrees(np.arctan2(y2 - y1, x2 - x1)) % 180
+        for x1, y1, x2, y2 in segments
+    ])
+    hist, bin_edges = np.histogram(angles, bins=18, range=(0, 180))
+    dominant_angle  = bin_edges[np.argmax(hist)] + 5
+
+    group_a, group_b = [], []
+    for seg, ang in zip(segments, angles):
+        diff = abs(ang - dominant_angle) % 180
+        if diff < 20 or diff > 160:
+            group_a.append(seg)
+        elif abs(diff - 90) < 20:
+            group_b.append(seg)
+
+    if debug:
+        _ensure_debug_dir()
+        cv2.imwrite(f"{DEBUG_DIR}/{tag}_hl_01_edges.jpg", edges)
+        vis = frame.copy()
+        for x1, y1, x2, y2 in group_a:
+            cv2.line(vis, (x1, y1), (x2, y2), (0, 0, 255), 2)
+        for x1, y1, x2, y2 in group_b:
+            cv2.line(vis, (x1, y1), (x2, y2), (0, 255, 255), 2)
+        cv2.imwrite(f"{DEBUG_DIR}/{tag}_hl_02_grouped.jpg", vis)
+
+    lines_a = _outer_two_lines(group_a)
+    lines_b = _outer_two_lines(group_b)
+
+    if len(lines_a) < 2 or len(lines_b) < 2:
+        return None
+
+    # Intersect the 4 pairs: a0xb0, a0xb1, a1xb1, a1xb0
+    p00 = _line_intersection(lines_a[0], lines_b[0])
+    p01 = _line_intersection(lines_a[0], lines_b[1])
+    p11 = _line_intersection(lines_a[1], lines_b[1])
+    p10 = _line_intersection(lines_a[1], lines_b[0])
+
+    if any(c is None for c in (p00, p01, p11, p10)):
+        return None
+
+    corners = order_corners(np.array([p00, p01, p11, p10]))
 
     if debug:
         _ensure_debug_dir()
         vis = frame.copy()
-        if found:
-            cv2.drawChessboardCorners(vis, pattern_size, corners, found)
-        else:
-            cv2.putText(vis, "NOT FOUND", (20, 40),
-                        cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 2)
-        cv2.imwrite(f"{DEBUG_DIR}/{tag}_chessboard_corners.jpg", vis)
+        for (x, y), lbl in zip(corners, ["TL", "TR", "BR", "BL"]):
+            ix, iy = int(x), int(y)
+            cv2.circle(vis, (ix, iy), 10, (0, 0, 255), -1)
+            cv2.putText(vis, lbl, (ix + 12, iy - 12),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+        pts = corners.astype(np.int32).reshape(-1, 1, 2)
+        cv2.polylines(vis, [pts], True, (0, 255, 0), 3)
+        cv2.imwrite(f"{DEBUG_DIR}/{tag}_hl_03_corners.jpg", vis)
 
-    if not found:
-        return None
-
-    corners = cv2.cornerSubPix(
-        gray, corners, (11, 11), (-1, -1),
-        criteria=(cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.01)
-    )
-    return corners.reshape(-1, 2)
-
-
-def estimate_board_outer_corners(inner_corners, pattern_size=(7, 7)):
-    """
-    Given the internal grid corners (from find_chessboard_corners),
-    extrapolate the 4 OUTER corners of the physical board by extending
-    one square-width beyond the outermost detected grid intersections.
-
-    Parameters
-    ----------
-    inner_corners : np.ndarray, shape (N, 2)
-        From find_chessboard_corners, in row-major order (pattern_size[0]
-        columns per row, pattern_size[1] rows).
-    pattern_size : tuple (cols-1, rows-1)
-        Internal corners used in detection.
-
-    Returns
-    -------
-    np.ndarray, shape (4, 2) -- [top-left, top-right, bottom-right, bottom-left],
-    or None if input is invalid.
-    """
-    if inner_corners is None:
-        return None
-
-    cols, rows = pattern_size
-    grid = inner_corners.reshape(rows, cols, 2)
-
-    # Estimate average square size in each direction from the known grid
-    col_vec = (grid[0, -1] - grid[0, 0]) / (cols - 1)   # step per column
-    row_vec = (grid[-1, 0] - grid[0, 0]) / (rows - 1)    # step per row
-
-    # Inner corners already exclude the outermost half-square border,
-    # so the outer board edge is one full step further out in each direction.
-    top_left     = grid[0, 0]  - col_vec - row_vec
-    top_right    = grid[0, -1] + col_vec - row_vec
-    bottom_right = grid[-1, -1] + col_vec + row_vec
-    bottom_left  = grid[-1, 0]  - col_vec + row_vec
-
-    return np.array([top_left, top_right, bottom_right, bottom_left], dtype=np.float32)
+    return corners
 
 
 # ---------------------------------------------------------------------------
-# Public stub -- REPLACE the body of this function when the new board arrives
+# Detector 2: Bright-surface contour (fallback)
+# ---------------------------------------------------------------------------
+
+def _detect_via_bright_surface(
+    frame: np.ndarray,
+    value_thresh: int = 130,
+    min_area_fraction: float = 0.05,
+    max_area_fraction: float = 0.90,
+    debug: bool = False,
+    tag: str = "frame",
+) -> np.ndarray | None:
+    """
+    Find board corners by isolating the bright playing surface.
+
+    Masks pixels brighter than *value_thresh* in HSV V channel, runs a large
+    morphological closing to bridge the dark squares, then fits a quad to
+    the largest resulting contour.
+
+    The *max_area_fraction* guard rejects contours that span the entire image
+    (image-border false positives).
+    """
+    h, w = frame.shape[:2]
+    image_area = h * w
+
+    hsv  = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, np.array([0, 0, value_thresh]), np.array([180, 255, 255]))
+
+    # Closing kernel must be larger than the dark chess squares (~80-100px)
+    # to bridge them into one solid region
+    k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (120, 120))
+    k_open  = cv2.getStructuringElement(cv2.MORPH_RECT, (20,  20))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k_close)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN,  k_open)
+
+    if debug:
+        _ensure_debug_dir()
+        cv2.imwrite(f"{DEBUG_DIR}/{tag}_bs_01_mask.jpg", mask)
+
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+
+    candidates = [
+        c for c in contours
+        if min_area_fraction * image_area <= cv2.contourArea(c) <= max_area_fraction * image_area
+    ]
+    if not candidates:
+        return None
+
+    largest = max(candidates, key=cv2.contourArea)
+
+    # Use convex hull + a larger epsilon to get a cleaner 4-corner approximation
+    hull  = cv2.convexHull(largest)
+    peri  = cv2.arcLength(hull, True)
+    approx = cv2.approxPolyDP(hull, 0.04 * peri, True)
+
+    if len(approx) == 4:
+        corners = approx.reshape(4, 2).astype(np.float32)
+    elif len(approx) > 4:
+        # Too many vertices -- fall back to the minimum-area bounding box
+        rect    = cv2.minAreaRect(hull)
+        corners = cv2.boxPoints(rect).astype(np.float32)
+    else:
+        return None  # < 4 vertices: degenerate
+
+    # Final guard: reject if any corner is on the image boundary (< 5px from edge)
+    margin = 5
+    if any(x < margin or x > w - margin or y < margin or y > h - margin
+           for x, y in corners):
+        return None
+
+    corners = order_corners(corners)
+
+    if debug:
+        vis = frame.copy()
+        pts = corners.astype(np.int32).reshape(-1, 1, 2)
+        cv2.polylines(vis, [pts], True, (0, 255, 0), 3)
+        for (x, y), lbl in zip(corners, ["TL", "TR", "BR", "BL"]):
+            cv2.circle(vis, (int(x), int(y)), 8, (0, 0, 255), -1)
+            cv2.putText(vis, lbl, (int(x)+12, int(y)-12),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+        cv2.imwrite(f"{DEBUG_DIR}/{tag}_bs_02_corners.jpg", vis)
+
+    return corners
+
+
+# ---------------------------------------------------------------------------
+# Public entry point -- replace THIS when the new board arrives
 # ---------------------------------------------------------------------------
 
 def detect_corners_and_homography(
     frame: np.ndarray,
-    pattern_size: tuple[int, int] = (7, 7),
+    pattern_size: tuple[int, int] = (7, 7),   # kept for API compatibility
     output_size: int = BOARD_OUTPUT_SIZE,
     debug: bool = False,
     tag: str = "frame",
@@ -140,19 +352,16 @@ def detect_corners_and_homography(
     Detect the four outer corners of the chessboard in *frame* and compute
     the homography matrix H that maps those corners to a square top-down view.
 
-    THIS IS A STUB.  The current implementation delegates to the OpenCV
-    checkerboard detector (find_chessboard_corners -> estimate_board_outer_corners).
-    When your new, smaller board arrives, replace ONLY the corner-finding logic
-    inside this function.  The rest of the pipeline -- warp_board_to_flat(),
-    extract_squares(), square_classifier -- all consume the (corners, H) pair
-    returned here and need no changes.
+    Detection is tried in order:
+      1. Hough-line outer-boundary intersection (primary)
+      2. Bright-surface contour (fallback)
 
     Parameters
     ----------
     frame : np.ndarray
         BGR image from the camera.
-    pattern_size : (cols-1, rows-1)
-        Number of *internal* corners.  7x7 for a standard 8x8 board.
+    pattern_size : tuple
+        Kept for API compatibility -- not used by current detectors.
     output_size : int
         Side length of the square output view in pixels.
     debug : bool
@@ -167,25 +376,24 @@ def detect_corners_and_homography(
     H : np.ndarray, shape (3, 3), dtype float64
         Perspective-transform (homography) from image to flat board view.
 
-    Returns (None, None) if detection fails.
+    Returns (None, None) if all detectors fail.
 
     -----------------------------------------------------------------------
-    TODO: Replace the body below with your new board-specific detector.
-          The function signature and return contract must stay the same.
+    TODO: When the new smaller board arrives, replace the detection logic
+          inside this function.  The function signature and (corners, H)
+          return contract must stay the same.
     -----------------------------------------------------------------------
     """
-    # ------------------------------------------------------------------ #
-    #  STUB IMPLEMENTATION -- swap this block for your real detector      #
-    # ------------------------------------------------------------------ #
-    inner = find_chessboard_corners(frame, pattern_size, debug=debug, tag=tag)
-    corners = estimate_board_outer_corners(inner, pattern_size)
-    # ------------------------------------------------------------------ #
+    corners = _detect_via_hough_lines(frame, debug=debug, tag=tag)
+
+    if corners is None:
+        corners = _detect_via_bright_surface(frame, debug=debug, tag=tag)
 
     if corners is None:
         return None, None
 
-    # Destination: axis-aligned square of side `output_size`
-    n = float(output_size)
+    # Compute homography
+    n   = float(output_size)
     dst = np.array([
         [0,   0  ],
         [n-1, 0  ],
@@ -202,9 +410,9 @@ def detect_corners_and_homography(
 
         vis = frame.copy()
         for (x, y), label in zip(corners, ["TL", "TR", "BR", "BL"]):
-            x, y = int(x), int(y)
-            cv2.circle(vis, (x, y), 8, (0, 0, 255), -1)
-            cv2.putText(vis, label, (x + 12, y - 12),
+            ix, iy = int(x), int(y)
+            cv2.circle(vis, (ix, iy), 8, (0, 0, 255), -1)
+            cv2.putText(vis, label, (ix + 12, iy - 12),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
         pts = np.array(corners, dtype=np.int32).reshape(-1, 1, 2)
         cv2.polylines(vis, [pts], isClosed=True, color=(0, 255, 0), thickness=3)
@@ -214,7 +422,7 @@ def detect_corners_and_homography(
 
 
 # ---------------------------------------------------------------------------
-# Drawing utility (kept for debug / visualisation scripts)
+# Drawing utility
 # ---------------------------------------------------------------------------
 
 def draw_corner_overlay(frame, corners, labels=None, color=(0, 255, 0), point_color=(0, 0, 255)):
@@ -246,19 +454,24 @@ def draw_corner_overlay(frame, corners, labels=None, color=(0, 255, 0), point_co
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    IMAGE_PATH   = "assets/image_copy.png"
-    PATTERN_SIZE = (7, 7)
+    import sys
+
+    IMAGE_PATH = sys.argv[1] if len(sys.argv) > 1 else "assets/image.png"
 
     frame = cv2.imread(IMAGE_PATH)
     if frame is None:
         raise FileNotFoundError(f"Could not read {IMAGE_PATH}")
 
-    corners, H = detect_corners_and_homography(frame, PATTERN_SIZE, debug=True, tag="test")
+    corners, H = detect_corners_and_homography(frame, debug=True, tag="test")
 
     if corners is None:
         print("Board not detected.")
     else:
-        print("Outer corners:")
+        print("Outer corners [TL, TR, BR, BL]:")
         print(corners)
         print("\nHomography matrix H:")
         print(H)
+        warped = cv2.warpPerspective(frame, H, (BOARD_OUTPUT_SIZE, BOARD_OUTPUT_SIZE))
+        _ensure_debug_dir()
+        cv2.imwrite(f"{DEBUG_DIR}/test_final_warp.jpg", warped)
+        print(f"\nWarped board saved to {DEBUG_DIR}/test_final_warp.jpg")

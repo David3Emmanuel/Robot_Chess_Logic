@@ -2,9 +2,8 @@
 from .camera import Camera, CameraError
 from .board_detector import (
     detect_corners_and_homography,
-    find_chessboard_corners,
-    estimate_board_outer_corners,
     draw_corner_overlay,
+    order_corners,
     BOARD_OUTPUT_SIZE,
 )
 from .square_classifier import (
@@ -26,9 +25,8 @@ __all__ = [
     "CameraError",
     # Board detection
     "detect_corners_and_homography",
-    "find_chessboard_corners",
-    "estimate_board_outer_corners",
     "draw_corner_overlay",
+    "order_corners",
     "BOARD_OUTPUT_SIZE",
     # Square classification
     "extract_squares",
