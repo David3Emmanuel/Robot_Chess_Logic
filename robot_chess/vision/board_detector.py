@@ -107,15 +107,17 @@ def _outer_two_lines(segments: list) -> list[tuple]:
     return the two outermost (a, b, c) boundary lines.
 
     Strategy:
-    1. Compute the group's representative direction from the MEDIAN segment
-       angle -- more stable than fitLine on the full endpoint cloud, which
-       can be skewed by the spatial distribution of endpoints.
-    2. Project all endpoints onto the perpendicular of that direction.
-    3. Fit a line to the point band at each extreme (outermost 10%, min 15px).
+    1. Compute the group's representative direction from the MEDIAN segment angle.
+    2. Project all endpoints onto the perpendicular (normal) of that direction.
+    3. Find the extreme bands (outermost 10%, min 15px).
+    4. FORCE both output lines to be PARALLEL to the median direction -- only
+       the perpendicular offset (intercept) is determined from the data.
 
-    This correctly handles near-vertical groups whose endpoint clouds are wide
-    (all endpoints span the board width) and would otherwise give a bad fitLine
-    direction if computed from the spatial cloud.
+    Forcing parallelism is the critical fix: when the extreme band has only a
+    few points (e.g. the board edge is partially off-screen), a free fitLine
+    through those points can be wildly rotated, causing intersections that land
+    thousands of pixels off-screen. Since both board edges ARE parallel, this
+    constraint is always valid and gives stable results even with 1 extreme point.
     """
     if len(segments) < 2:
         return []
@@ -134,6 +136,10 @@ def _outer_two_lines(segments: list) -> list[tuple]:
     direction = np.array([np.cos(med_angle), np.sin(med_angle)], dtype=np.float64)
     normal    = np.array([-direction[1], direction[0]], dtype=np.float64)
 
+    # (a, b) for the shared direction: line equation is a*x + b*y = c
+    # normal IS (a, b) already normalised
+    a, b = normal[0], normal[1]
+
     # Project all endpoints onto the normal axis
     centroid = pts.mean(axis=0)
     offsets  = (pts - centroid) @ normal
@@ -146,9 +152,14 @@ def _outer_two_lines(segments: list) -> list[tuple]:
     near_min = pts[offsets <= offsets.min() + band]
     near_max = pts[offsets >= offsets.max() - band]
 
-    l1 = _fit_line_abc(near_min)
-    l2 = _fit_line_abc(near_max)
-    return [l for l in (l1, l2) if l is not None]
+    # Force lines to be parallel to the median direction.
+    # Line equation: a*x + b*y = c
+    # For each boundary, c is the mean of (a*x + b*y) over the extreme-band
+    # points in ORIGINAL (non-centroid-relative) coordinates.
+    c_min = float(np.mean(near_min @ normal))
+    c_max = float(np.mean(near_max @ normal))
+
+    return [(a, b, c_min), (a, b, c_max)]
 
 
 def _detect_via_hough_lines(
