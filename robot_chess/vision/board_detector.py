@@ -349,6 +349,82 @@ def _detect_via_bright_surface(
 
 
 # ---------------------------------------------------------------------------
+# 3-corner recovery
+# ---------------------------------------------------------------------------
+
+def _reconstruct_missing_corner(
+    corners: np.ndarray,
+    frame_shape: tuple,
+    offscreen_margin: int = 20,
+) -> tuple[np.ndarray, int | None]:
+    """
+    If exactly one corner is outside the visible image area, reconstruct it
+    from the other three using the parallelogram (diagonal-bisection) property:
+
+        TL + BR = TR + BL   (diagonals share the same midpoint)
+
+    So any missing corner M = its two edge-neighbours summed, minus the opposite:
+
+        TL = TR + BL - BR
+        TR = TL + BR - BL
+        BR = TL + BL - TR   (note: corrected -- opposite of BR is TL)
+        BL = TR + BR - TR   (wrong) -- see table below
+
+    Correct derivation from TL + BR = TR + BL:
+        TL = TR + BL - BR
+        TR = TL + BR - BL
+        BR = TR + BL - TL
+        BL = TL + BR - TR
+
+    Parameters
+    ----------
+    corners : np.ndarray, shape (4, 2), dtype float32
+        Ordered [TL, TR, BR, BL].
+    frame_shape : tuple
+        (height, width, ...) of the source frame.
+    offscreen_margin : int
+        A corner is considered off-screen if it is more than this many pixels
+        outside the image boundary.
+
+    Returns
+    -------
+    corners : np.ndarray, shape (4, 2)
+        Corners with the missing one reconstructed.
+    missing_idx : int | None
+        Index (0=TL, 1=TR, 2=BR, 3=BL) of the reconstructed corner, or None
+        if no corner was off-screen (or more than one was -- reconstruction
+        is not attempted in that case).
+    """
+    h, w = frame_shape[:2]
+    m = offscreen_margin
+
+    def is_offscreen(pt):
+        x, y = pt
+        return x < -m or x > w + m or y < -m or y > h + m
+
+    off = [i for i, pt in enumerate(corners) if is_offscreen(pt)]
+
+    if len(off) != 1:
+        # Nothing to fix, or too many missing for reliable reconstruction
+        return corners, None
+
+    idx = off[0]
+    tl, tr, br, bl = corners
+
+    # Reconstruction formulas derived from TL + BR = TR + BL
+    reconstructed = {
+        0: tr + bl - br,   # TL
+        1: tl + br - bl,   # TR
+        2: tr + bl - tl,   # BR
+        3: tl + br - tr,   # BL
+    }[idx]
+
+    corners = corners.copy()
+    corners[idx] = reconstructed
+    return corners, idx
+
+
+# ---------------------------------------------------------------------------
 # Public entry point -- replace THIS when the new board arrives
 # ---------------------------------------------------------------------------
 
@@ -403,6 +479,14 @@ def detect_corners_and_homography(
     if corners is None:
         return None, None
 
+    # If exactly one corner landed off-screen, recover it from the other three
+    # using the parallelogram property: TL + BR = TR + BL.
+    # A margin of 80px allows for minor homography extrapolation overshoot
+    # without treating it as a genuinely missing corner.
+    corners, reconstructed_idx = _reconstruct_missing_corner(
+        corners, frame.shape, offscreen_margin=80
+    )
+
     # Compute homography
     n   = float(output_size)
     dst = np.array([
@@ -420,11 +504,15 @@ def detect_corners_and_homography(
         cv2.imwrite(f"{DEBUG_DIR}/{tag}_homography_warp.jpg", warped)
 
         vis = frame.copy()
-        for (x, y), label in zip(corners, ["TL", "TR", "BR", "BL"]):
+        labels = ["TL", "TR", "BR", "BL"]
+        for i, ((x, y), label) in enumerate(zip(corners, labels)):
             ix, iy = int(x), int(y)
-            cv2.circle(vis, (ix, iy), 8, (0, 0, 255), -1)
-            cv2.putText(vis, label, (ix + 12, iy - 12),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+            # Yellow = reconstructed corner, red = directly detected
+            colour = (0, 255, 255) if i == reconstructed_idx else (0, 0, 255)
+            cv2.circle(vis, (ix, iy), 8, colour, -1)
+            suffix = " (reconstructed)" if i == reconstructed_idx else ""
+            cv2.putText(vis, label + suffix, (ix + 12, iy - 12),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, colour, 2)
         pts = np.array(corners, dtype=np.int32).reshape(-1, 1, 2)
         cv2.polylines(vis, [pts], isClosed=True, color=(0, 255, 0), thickness=3)
         cv2.imwrite(f"{DEBUG_DIR}/{tag}_corners_overlay.jpg", vis)

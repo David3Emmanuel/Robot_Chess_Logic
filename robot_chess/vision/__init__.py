@@ -4,6 +4,7 @@ from .board_detector import (
     detect_corners_and_homography,
     draw_corner_overlay,
     order_corners,
+    _reconstruct_missing_corner as reconstruct_missing_corner,
     BOARD_OUTPUT_SIZE,
 )
 from .square_classifier import (
@@ -27,6 +28,7 @@ __all__ = [
     "detect_corners_and_homography",
     "draw_corner_overlay",
     "order_corners",
+    "reconstruct_missing_corner",
     "BOARD_OUTPUT_SIZE",
     # Square classification
     "extract_squares",
