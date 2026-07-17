@@ -425,7 +425,100 @@ def _reconstruct_missing_corner(
 
 
 # ---------------------------------------------------------------------------
-# Public entry point -- replace THIS when the new board arrives
+# ArUco-based detector (Primary for new board)
+# ---------------------------------------------------------------------------
+
+def _detect_via_aruco(
+    frame: np.ndarray,
+    debug: bool = False,
+    tag: str = "frame",
+) -> tuple[np.ndarray, int | None] | tuple[None, None]:
+    """
+    Detect board corners via ArUco markers on the A3 printed board.
+
+    Requires at least 3 markers to be visible. Reconstructs the 4th marker if missing.
+    Returns (corners, reconstructed_idx) or (None, None).
+    """
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+    parameters = cv2.aruco.DetectorParameters()
+    detector = cv2.aruco.ArucoDetector(dictionary, parameters)
+    aruco_corners, ids, rejected = detector.detectMarkers(frame)
+
+    if ids is None or len(ids) < 3:
+        return None, None
+
+    marker_centers = {}
+    for idx, cid in zip(ids.flatten(), aruco_corners):
+        marker_centers[idx] = np.mean(cid[0], axis=0)
+
+    all_ids = {0, 1, 2, 3}
+    detected_ids = set(marker_centers.keys())
+    missing_ids = all_ids - detected_ids
+
+    reconstructed_idx = None
+    if len(missing_ids) == 1:
+        missing_id = missing_ids.pop()
+        if missing_id == 3:   # TL
+            marker_centers[3] = marker_centers[2] + marker_centers[0] - marker_centers[1]
+            reconstructed_idx = 0
+        elif missing_id == 2: # TR
+            marker_centers[2] = marker_centers[3] + marker_centers[1] - marker_centers[0]
+            reconstructed_idx = 1
+        elif missing_id == 1: # BR
+            marker_centers[1] = marker_centers[2] + marker_centers[0] - marker_centers[3]
+            reconstructed_idx = 2
+        elif missing_id == 0: # BL
+            marker_centers[0] = marker_centers[3] + marker_centers[1] - marker_centers[2]
+            reconstructed_idx = 3
+    elif len(missing_ids) > 1:
+        return None, None
+
+    # Canonical marker centers in 3508x4961 A3 template
+    can_markers = np.array([
+        [347.5, 1073.5],  # 3: TL
+        [3158.5, 1073.5], # 2: TR
+        [3158.5, 3884.5], # 1: BR
+        [347.5, 3884.5]   # 0: BL
+    ], dtype=np.float32)
+
+    # Reordered detected marker centers: 3 (TL), 2 (TR), 1 (BR), 0 (BL)
+    det_markers = np.array([
+        marker_centers[3],
+        marker_centers[2],
+        marker_centers[1],
+        marker_centers[0]
+    ], dtype=np.float32)
+
+    # Compute homography from canonical marker centers to detected ones
+    H_can_to_cam, _ = cv2.findHomography(can_markers, det_markers)
+
+    # Canonical chessboard outer corners
+    can_board = np.array([
+        [525.97, 1251.95], # TL
+        [2982.07, 1251.93], # TR
+        [2981.96, 3708.01], # BR
+        [526.05, 3707.97]   # BL
+    ], dtype=np.float32).reshape(-1, 1, 2)
+
+    # Project to find board corners in camera frame
+    det_board = cv2.perspectiveTransform(can_board, H_can_to_cam).reshape(4, 2)
+
+    if debug:
+        _ensure_debug_dir()
+        vis = frame.copy()
+        for idx in range(4):
+            x, y = int(marker_centers[idx][0]), int(marker_centers[idx][1])
+            color = (0, 255, 255) if idx in missing_ids else (0, 255, 0)
+            cv2.circle(vis, (x, y), 10, color, -1)
+            cv2.putText(vis, f"Marker {idx}", (x + 12, y - 12),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+        cv2.imwrite(f"{DEBUG_DIR}/{tag}_aruco_markers_vis.jpg", vis)
+
+    return det_board, reconstructed_idx
+
+
+# ---------------------------------------------------------------------------
+# Public entry point
 # ---------------------------------------------------------------------------
 
 def detect_corners_and_homography(
@@ -440,8 +533,9 @@ def detect_corners_and_homography(
     the homography matrix H that maps those corners to a square top-down view.
 
     Detection is tried in order:
-      1. Hough-line outer-boundary intersection (primary)
-      2. Bright-surface contour (fallback)
+      1. ArUco markers on the A3 printed board (primary)
+      2. Hough-line outer-boundary intersection (fallback for legacy images)
+      3. Bright-surface contour (fallback)
 
     Parameters
     ----------
@@ -464,28 +558,28 @@ def detect_corners_and_homography(
         Perspective-transform (homography) from image to flat board view.
 
     Returns (None, None) if all detectors fail.
-
-    -----------------------------------------------------------------------
-    TODO: When the new smaller board arrives, replace the detection logic
-          inside this function.  The function signature and (corners, H)
-          return contract must stay the same.
-    -----------------------------------------------------------------------
     """
-    corners = _detect_via_hough_lines(frame, debug=debug, tag=tag)
+    corners = None
+    reconstructed_idx = None
+
+    # Try ArUco first
+    corners, reconstructed_idx = _detect_via_aruco(frame, debug=debug, tag=tag)
 
     if corners is None:
-        corners = _detect_via_bright_surface(frame, debug=debug, tag=tag)
+        # Fall back to legacy Hough line detector
+        corners = _detect_via_hough_lines(frame, debug=debug, tag=tag)
 
-    if corners is None:
-        return None, None
+        if corners is None:
+            # Fall back to legacy bright-surface contour detector
+            corners = _detect_via_bright_surface(frame, debug=debug, tag=tag)
 
-    # If exactly one corner landed off-screen, recover it from the other three
-    # using the parallelogram property: TL + BR = TR + BL.
-    # A margin of 80px allows for minor homography extrapolation overshoot
-    # without treating it as a genuinely missing corner.
-    corners, reconstructed_idx = _reconstruct_missing_corner(
-        corners, frame.shape, offscreen_margin=80
-    )
+        if corners is None:
+            return None, None
+
+        # Reconstruct missing corner if exactly one is off-screen
+        corners, reconstructed_idx = _reconstruct_missing_corner(
+            corners, frame.shape, offscreen_margin=80
+        )
 
     # Compute homography
     n   = float(output_size)
